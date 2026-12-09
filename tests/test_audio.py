@@ -204,3 +204,89 @@ def test_start_output_starts_stream_below_startup_buffer(monkeypatch) -> None:
     player._stream_executor.shutdown(wait=True)  # noqa: SLF001
 
     assert stream.started
+
+
+class _StartupXrunStatus:
+    """Flags PortAudio's JACK host API sets on the first callback after a start."""
+
+    input_underflow = False
+    input_overflow = True
+    output_underflow = True
+    output_overflow = False
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __str__(self) -> str:
+        return "input overflow, output underflow"
+
+
+class _RecordingOutputStream(_FakeOutputStream):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.calls: list[str] = []
+
+    def start(self) -> None:
+        self.calls.append("start")
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+def _startup_player(monkeypatch, clock: list[int]) -> AudioPlayer:
+    """Return a player whose stream has started and is waiting for t=1 s."""
+    monkeypatch.setattr(sendspin.audio.sounddevice, "RawOutputStream", _RecordingOutputStream)
+    player = AudioPlayer(lambda ts: ts, lambda ts: ts, now_us=lambda: clock[0])
+    player.set_format(_pcm_format(48_000), device=SimpleNamespace(device_id=None))
+    # 10 ms chunks of a constant, non-silent sample
+    for i in range(20):
+        player.submit(1_000_000 + i * 10_000, b"\x10\x00\x20\x00" * 480)
+    assert player._playback_state == PlaybackState.WAITING_FOR_START  # noqa: SLF001
+    return player
+
+
+def _callback(player: AudioPlayer, status: object, frames: int = 480) -> bytes:
+    out = bytearray(frames * 4)
+    player._audio_callback(  # noqa: SLF001
+        memoryview(out),
+        frames=frames,
+        time=SimpleNamespace(outputBufferDacTime=0.0),
+        status=status,
+    )
+    return bytes(out)
+
+
+def test_startup_xrun_flag_keeps_queued_audio_and_stream(monkeypatch) -> None:
+    # PortAudio over PipeWire's JACK emulation reports the stream's own
+    # start as an xrun. Acting on it (dropping the queue, stopping the
+    # stream) makes the next start raise the same flag: a stop/start loop
+    # that never leaves WAITING_FOR_START.
+    clock = [0]
+    player = _startup_player(monkeypatch, clock)
+    stream = player._stream  # noqa: SLF001
+    queued = player._queue.qsize()  # noqa: SLF001
+
+    assert _callback(player, _StartupXrunStatus()) == b"\x00" * 480 * 4
+    player.submit(1_200_000, b"\x10\x00\x20\x00" * 480)
+    player._stream_executor.shutdown(wait=True)  # noqa: SLF001
+
+    assert stream.calls == ["start"]
+    assert player._queue.qsize() == queued + 1  # noqa: SLF001
+    assert player._playback_state == PlaybackState.WAITING_FOR_START  # noqa: SLF001
+    assert player._first_server_timestamp_us == 1_000_000  # noqa: SLF001
+
+
+def test_startup_xrun_flag_does_not_delay_playback(monkeypatch) -> None:
+    clock = [0]
+    player = _startup_player(monkeypatch, clock)
+    _callback(player, _StartupXrunStatus())
+    player.submit(1_200_000, b"\x10\x00\x20\x00" * 480)
+
+    clock[0] = 1_000_000
+    out = _callback(player, _NoCallbackStatus())
+
+    assert player._playback_state == PlaybackState.PLAYING  # noqa: SLF001
+    assert out == b"\x10\x00\x20\x00" * 480
