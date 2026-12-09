@@ -419,8 +419,13 @@ class AudioPlayer:
         # Capture exact DAC output time and update playback position
         self._update_playback_position_from_dac(time)
 
+        # Before playback starts there is nothing to skip. PortAudio's JACK host
+        # API (e.g. PipeWire's JACK emulation) raises these flags on the first
+        # callback after every stream start, so don't warn about them.
+        if underflow and self._playback_state != PlaybackState.PLAYING:
+            logger.debug("Ignoring audio callback status before playback: %s", status)
         # Skip queued audio whose play time passed during the underflow.
-        if underflow:
+        elif underflow:
             cursor_before_us = self._server_ts_cursor_us
             if (
                 self._playback_state == PlaybackState.PLAYING

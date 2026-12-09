@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from types import SimpleNamespace
 
@@ -290,3 +291,26 @@ def test_startup_xrun_flag_does_not_delay_playback(monkeypatch) -> None:
 
     assert player._playback_state == PlaybackState.PLAYING  # noqa: SLF001
     assert out == b"\x10\x00\x20\x00" * 480
+
+
+def test_startup_xrun_flag_is_not_logged_as_a_warning(monkeypatch, caplog) -> None:
+    clock = [0]
+    player = _startup_player(monkeypatch, clock)
+
+    with caplog.at_level(logging.DEBUG, logger="sendspin.audio"):
+        _callback(player, _StartupXrunStatus())
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_underflow_while_playing_is_still_a_warning(monkeypatch, caplog) -> None:
+    clock = [0]
+    player = _startup_player(monkeypatch, clock)
+    clock[0] = 1_000_000
+    _callback(player, _NoCallbackStatus())
+    assert player._playback_state == PlaybackState.PLAYING  # noqa: SLF001
+
+    with caplog.at_level(logging.WARNING, logger="sendspin.audio"):
+        _callback(player, _StartupXrunStatus())
+
+    assert any("underflow" in r.getMessage() for r in caplog.records)
